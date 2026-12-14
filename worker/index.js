@@ -42,6 +42,13 @@
  *
  * Fourth endpoint, DELETE /image/:word — evicts a word's cached image
  * (no-op if there wasn't one), e.g. to make room for a redo.
+ *
+ * Fifth endpoint, POST /image/:word/fetch, body = {"url": "..."}. The
+ * worker downloads that picture itself and stores *its own copy* as the
+ * word's image, so the picture outlives the page it came from. It has to
+ * be the worker that fetches: a browser may only read another site's
+ * response if that site opts in with CORS headers, and most image hosts
+ * don't.
  */
 
 const SYNC_ID_RE = /^[A-Za-z0-9_-]{16,64}$/;
@@ -296,6 +303,151 @@ async function handleImageUpload(request, env, word) {
   return json({ ok: true });
 }
 
+const MAX_REDIRECTS = 3;
+const FETCH_TIMEOUT_MS = 15000;
+
+/** What kind of picture these bytes are, read from the bytes themselves,
+ * or null if it is none this app stores. The server's Content-Type is not
+ * to be trusted for this: hosts routinely label images
+ * `application/octet-stream` or `binary/octet-stream`, and a page that
+ * isn't an image at all can still say `image/png`. SVG is deliberately
+ * not on the list — it is a document that can carry script, and this
+ * worker serves what it stores from its own origin. */
+function sniffImageType(b) {
+  const at = (i, ...bytes) => bytes.every((v, k) => b[i + k] === v);
+  const ascii = (i, text) => [...text].every((ch, k) => b[i + k] === ch.charCodeAt(0));
+  if (b.length < 12) return null;
+  if (at(0, 0x89, 0x50, 0x4e, 0x47)) return 'image/png';
+  if (at(0, 0xff, 0xd8, 0xff)) return 'image/jpeg';
+  if (ascii(0, 'GIF8')) return 'image/gif';
+  if (ascii(0, 'RIFF') && ascii(8, 'WEBP')) return 'image/webp';
+  if (ascii(4, 'ftyp') && (ascii(8, 'avif') || ascii(8, 'avis'))) return 'image/avif';
+  return null;
+}
+
+/** Whether a URL is one this worker should be willing to fetch for
+ * someone: plain http(s) to a named public host. Workers cannot reach a
+ * private network from the edge anyway, so this is a courtesy that turns
+ * the obvious mistakes into a clear message, not the thing standing
+ * between the open internet and anything sensitive. */
+function checkFetchableUrl(url) {
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return 'Only http and https links work.';
+  if (url.username || url.password) return "Links with a username or password aren't supported.";
+  const host = url.hostname.toLowerCase();
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.startsWith('[') ||
+    /^\d+\.\d+\.\d+\.\d+$/.test(host) ||
+    !host.includes('.')
+  ) {
+    return "That address isn't a public website.";
+  }
+  return null;
+}
+
+/** Downloads `link` as an image — following a few redirects, each
+ * re-checked — and returns { bytes, contentType } or { error, status }.
+ * The size cap is enforced while reading, not just from Content-Length,
+ * which a server can omit or misstate. */
+async function downloadImage(link) {
+  let url = link;
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), FETCH_TIMEOUT_MS);
+  try {
+    let res;
+    for (let hop = 0; ; hop++) {
+      const problem = checkFetchableUrl(url);
+      if (problem) return { error: problem, status: 400 };
+      res = await fetch(url, {
+        redirect: 'manual',
+        signal: abort.signal,
+        headers: {
+          // Some image hosts turn away anything that doesn't look like a
+          // browser asking for a picture.
+          'User-Agent': 'Mozilla/5.0 (compatible; scrabble-study-image-fetch)',
+          Accept: 'image/avif,image/webp,image/png,image/jpeg,image/gif,*/*;q=0.5',
+        },
+      });
+      if (res.status >= 300 && res.status < 400 && res.headers.get('Location')) {
+        if (hop >= MAX_REDIRECTS) return { error: 'Too many redirects.', status: 502 };
+        url = new URL(res.headers.get('Location'), url);
+        continue;
+      }
+      break;
+    }
+    if (!res.ok) {
+      return { error: `That site answered HTTP ${res.status}. Is the link still alive, and public?`, status: 502 };
+    }
+    const declared = Number(res.headers.get('Content-Length'));
+    if (declared > MAX_IMAGE_BYTES) return { error: tooLarge(), status: 413 };
+
+    const chunks = [];
+    let total = 0;
+    const reader = res.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_IMAGE_BYTES) {
+        await reader.cancel();
+        return { error: tooLarge(), status: 413 };
+      }
+      chunks.push(value);
+    }
+    const bytes = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    const contentType = sniffImageType(bytes);
+    if (!contentType) {
+      const said = (res.headers.get('Content-Type') || 'unknown type').split(';')[0];
+      return {
+        error: `That link isn't a PNG, JPEG, GIF, WebP or AVIF picture (it returned ${said}). Use the picture's own address — right-click it and copy the image address.`,
+        status: 415,
+      };
+    }
+    return { bytes, contentType };
+  } catch (err) {
+    if (err.name === 'AbortError') return { error: 'That site took too long to answer.', status: 504 };
+    return { error: `Couldn't download that link: ${err.message}`, status: 502 };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function tooLarge() {
+  return `Image too large (max ${MAX_IMAGE_BYTES / (1024 * 1024)}MB)`;
+}
+
+/** Fetches a picture from a URL and keeps a copy as the word's image —
+ * the copy is the point: a link can die, the stored picture won't. The
+ * address it came from is kept alongside, as metadata, for the day
+ * someone wonders where a picture came from. */
+async function handleImageFromUrl(request, env, word) {
+  if (!WORD_RE.test(word)) {
+    return json({ error: 'Invalid word' }, 400);
+  }
+  let link;
+  try {
+    const body = await request.json();
+    link = new URL(String(body.url || '').trim());
+  } catch {
+    return json({ error: "That doesn't look like a web address." }, 400);
+  }
+  const got = await downloadImage(link);
+  if (got.error) return json({ error: got.error }, got.status);
+  await env.IMAGES.put(`${word}.jpg`, got.bytes, {
+    httpMetadata: { contentType: got.contentType },
+    customMetadata: { sourceUrl: link.href.slice(0, 1000) },
+  });
+  return json({ ok: true, contentType: got.contentType, bytes: got.bytes.byteLength });
+}
+
 /** Evicts a word's cached image (no-op if there wasn't one) — e.g. to
  * make room for a redo. */
 async function handleImageDelete(env, word) {
@@ -333,6 +485,14 @@ export default {
     if (imageMatch && request.method === 'PUT') {
       try {
         return await handleImageUpload(request, env, decodeURIComponent(imageMatch[1]));
+      } catch (err) {
+        return json({ error: `Internal error: ${err.message}` }, 500);
+      }
+    }
+    const fetchMatch = url.pathname.match(/^\/image\/([^/]+)\/fetch$/);
+    if (fetchMatch && request.method === 'POST') {
+      try {
+        return await handleImageFromUrl(request, env, decodeURIComponent(fetchMatch[1]));
       } catch (err) {
         return json({ error: `Internal error: ${err.message}` }, 500);
       }

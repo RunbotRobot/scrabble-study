@@ -542,6 +542,25 @@ see the Edit tools below, which exist for when it isn't.
   A paste that arrives as markup rather than on the event — Safari
   likes to insert an `<img>` and leave `clipboardData` empty — is read
   back out of the box and uploaded the same way.
+- **An image address (URL).** Type or paste a link into the address box
+  and press "Add from URL" (or Enter) — or just paste the link into the
+  paste box above, which does the same. The *worker* downloads the
+  picture (`POST /image/:word/fetch`, body `{"url": "..."}`) and stores
+  its own copy in R2, so the picture survives the original link dying.
+  It has to be the worker: a browser can only read another site's image
+  if that site sends CORS headers, and most don't. What's displayed
+  afterwards is the stored copy, so seeing it means the copy exists. The
+  worker accepts only http(s) links to a named public host (no
+  `localhost`, bare IPs or embedded passwords, re-checked on each of up
+  to three redirects), gives up after 15 seconds, and refuses anything
+  over the 8MB cap while reading, whatever Content-Length claimed. It
+  identifies the picture from its first bytes rather than trusting the
+  Content-Type — hosts often label images `application/octet-stream`,
+  and a page can claim `image/png` — and stores PNG, JPEG, GIF, WebP or
+  AVIF only; SVG is refused because it can carry script. A link to a
+  web *page* (rather than the picture itself) is refused with a message
+  saying so; use the picture's own address ("Copy image address"). The
+  link it came from is kept as the object's `sourceUrl` metadata.
 - **Choose a file**, for a picture that's already saved somewhere. That upload goes to the worker's `PUT /image/:word`
 (raw image bytes, `Content-Type: image/*`) and is stored in Cloudflare
 R2, shared globally rather than per-device — every other device, and

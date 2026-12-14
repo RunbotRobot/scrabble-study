@@ -413,7 +413,8 @@ button.secondary {
 
 .wd-image-copy-btn,
 .wd-image-paste-btn,
-.wd-image-choose-btn {
+.wd-image-choose-btn,
+.wd-image-url-btn {
   font-size: 0.8rem;
   padding: 0.4rem 0.6rem;
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
@@ -459,6 +460,27 @@ button.secondary {
 .wd-image-paste-zone img {
   max-width: 100%;
   max-height: 4rem;
+}
+
+/* Address box and its button on one row where they fit, stacked where
+   they don't (the slot can be as narrow as 110px). */
+.wd-image-url-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.wd-image-url-input {
+  flex: 1 1 8rem;
+  min-width: 0;
+  padding: 0.4rem 0.5rem;
+  border: 1px solid var(--tile-border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--ink);
+  /* 16px keeps iOS from zooming the page when the box is focused. */
+  font-size: 16px;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
 }
 
 .wd-image-upload-status {

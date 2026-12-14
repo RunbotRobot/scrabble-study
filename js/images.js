@@ -174,6 +174,19 @@ function missingStateHtml() {
       ></div>
       <button type="button" class="wd-image-choose-btn secondary">Choose a file</button>
       <input type="file" accept="image/*" class="wd-image-file-input" hidden />
+      <form class="wd-image-url-form" novalidate>
+        <input
+          type="url"
+          class="wd-image-url-input"
+          placeholder="or paste an image address (URL)"
+          aria-label="Image address"
+          inputmode="url"
+          autocomplete="off"
+          autocapitalize="off"
+          spellcheck="false"
+        />
+        <button type="submit" class="wd-image-url-btn secondary">Add from URL</button>
+      </form>
       <p class="wd-image-upload-status"></p>
     </div>
   `;
@@ -251,6 +264,55 @@ async function uploadImage(word, file, wrapEl) {
   }
 }
 
+/** Has the server download the picture at `rawUrl` and keep its own copy
+ * as this word's image, so it survives the link going dead. The server
+ * does the downloading because a browser can't read most other sites'
+ * images (no CORS), and could only hand back bytes it was allowed to see
+ * anyway. What gets shown afterwards is the stored copy, not the
+ * original link — if that displays, the copy is really there. */
+async function uploadImageFromUrl(word, rawUrl, wrapEl) {
+  const statusEl = wrapEl.querySelector('.wd-image-upload-status');
+  const say = (text) => {
+    if (statusEl) statusEl.textContent = text;
+  };
+  let link;
+  try {
+    link = new URL(rawUrl.trim());
+    if (link.protocol !== 'http:' && link.protocol !== 'https:') throw new Error('not web');
+  } catch {
+    say('⚠️ Paste a full web address, starting with http:// or https://');
+    return false;
+  }
+  say('Saving a copy…');
+  try {
+    const res = await fetch(`${WORKER_URL}/image/${encodeURIComponent(word)}/fetch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: link.href }),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.error || `couldn't save it (HTTP ${res.status})`);
+    }
+    preloaded.delete(word);
+    // A fresh query string so the browser can't answer from a copy of
+    // whatever this word's picture was before.
+    showImage(wrapEl, `${imageUrlFor(word)}&t=${Date.now()}`);
+    return true;
+  } catch (err) {
+    console.error('Image fetch-by-URL failed:', err);
+    say(`⚠️ ${err.message}`);
+    return false;
+  }
+}
+
+/** Text that is, on its own, a web link — what a paste of an image's
+ * address looks like. */
+function asWebLink(text) {
+  const t = (text || '').trim();
+  return /^https?:\/\/\S+$/i.test(t) ? t : null;
+}
+
 function wireMissing(wrapEl) {
   const word = wrapEl.dataset.imageWord;
   const definition = wrapEl.dataset.imageDefinition;
@@ -278,12 +340,32 @@ function wireMissing(wrapEl) {
     if (file) uploadImage(word, file, wrapEl);
   });
 
+  const urlForm = wrapEl.querySelector('.wd-image-url-form');
+  const urlInput = wrapEl.querySelector('.wd-image-url-input');
+  urlForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const submitBtn = urlForm.querySelector('button');
+    submitBtn.disabled = true;
+    await uploadImageFromUrl(word, urlInput.value, wrapEl);
+    // On success the slot has been replaced; on failure it's still here
+    // and should be usable again, with the address left to correct.
+    submitBtn.disabled = false;
+  });
+
   const zone = wrapEl.querySelector('.wd-image-paste-zone');
   zone.addEventListener('paste', (e) => {
     const item = [...(e.clipboardData?.items || [])].find((i) => i.type.startsWith('image/'));
     if (item) {
       e.preventDefault();
       uploadImage(word, item.getAsFile(), wrapEl);
+      return;
+    }
+    // Copying "image address" in a browser puts a link on the clipboard,
+    // not a picture; pasting it here does the same as the address box.
+    const link = asWebLink(e.clipboardData?.getData('text/plain'));
+    if (link) {
+      e.preventDefault();
+      uploadImageFromUrl(word, link, wrapEl);
       return;
     }
     // Nothing usable on the event itself — but the box is editable, so

@@ -559,13 +559,17 @@ see the Edit tools below, which exist for when it isn't.
   as its picture (Open Graph / Twitter card / `image_src`), then each
   `<img>` and `<picture>` source in order (lazy-loading attributes and the
   largest entry of a `srcset` included; `<base href>` respected; ones
-  declared 64px or smaller dropped), then links straight to picture
+  declared 64px or smaller dropped; any that the address itself shows to be
+  a cropped or thumbnail rendition — Instagram's crop box, Google's `-c`,
+  `fit=crop`, Cloudinary `c_fill`, WordPress `-300x300` — go last, because
+  a page's nominated picture is often a square cut from the middle of the
+  real one), then links straight to picture
   files, which is how galleries point at the full-size version of a
   thumbnail. Pictures a script adds after the page loads aren't visible
   to this. Each candidate is then fetched through `GET /image-proxy`
   (with the page sent as the Referer, since many hosts only serve a
   picture to a request that looks like it came from the page) *before*
-  it is shown, so what you approve is the file that gets stored (the
+  it is shown (its pixel size is printed beside the question, which makes a thumbnail easy to spot), so what you approve is the file that gets stored (the
   ordinary `PUT`, with an `X-Source-Url` header recorded as the object's
   `sourceUrl` metadata). One the worker can't get — a host that refuses
   it, something that isn't actually a picture, a decoding failure — is

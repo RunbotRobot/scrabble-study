@@ -400,7 +400,7 @@ async function addFromWebAddress(word, rawUrl, wrapEl) {
     const picture = await get(i);
     if (!picture) continue;
     shown++;
-    const answer = await askAboutPicture(wrapEl, picture, `(picture ${shown})`);
+    const answer = await askAboutPicture(wrapEl, picture, `(picture ${shown} · ${picture.w} × ${picture.h})`);
     if (answer === 'yes') {
       for (const button of wrapEl.querySelectorAll('button')) button.disabled = true;
       say('Saving a copy…');

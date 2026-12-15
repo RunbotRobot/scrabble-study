@@ -483,6 +483,33 @@ function bestOfSrcset(srcset) {
   return best;
 }
 
+/** Whether an address is evidently a cropped or thumbnail rendition of a
+ * picture, which the same page usually also carries whole. These are what
+ * a page nominates as its picture (a share-card image is cut to a square
+ * or 1.91:1 so it previews neatly) and what its listings use, and picking
+ * one saves a picture with its sides missing: Instagram's og:image for a
+ * 1440x1490 photo is the middle 640x640 of it, named in the address
+ * itself (`stp=c288.0.864.864a_...`, a crop box), while the whole photo is
+ * elsewhere on the page under `stp=dst-jpegr_...`.
+ *
+ * Recognised from the address alone, for the hosts that say so in it:
+ * Instagram's crop box and small fixed sizes, Google's `-c` suffix,
+ * imgix/Unsplash-style `fit=crop`, Cloudinary's `c_fill` and friends, and
+ * WordPress's `-300x300` resized copies. A match is not removed, only
+ * offered after everything that isn't one — it may be all there is. */
+function looksCropped(url) {
+  const href = url.href;
+  const stp = url.searchParams.get('stp') || '';
+  if (/(?:^|_|\/)c\d+\.\d+\.\d+\.\d+/.test(stp)) return true;
+  const small = stp.match(/(?:^|_)s(\d+)x(\d+)(?:_|$)/);
+  if (small && Math.max(Number(small[1]), Number(small[2])) <= 320) return true;
+  if (/=(?:[a-z]*\d+(?:-[a-z]*\d*)*)?-c(?:-|$)/.test(href)) return true; // Google: =w500-h500-c
+  if (/[?&](?:fit|mode)=(?:crop|fill)\b/i.test(href) || /[?&]crop=/i.test(href)) return true;
+  if (/\/c_(?:fill|crop|thumb|lfill)\b/.test(href) || /,c_(?:fill|crop|thumb|lfill)\b/.test(href)) return true;
+  if (/-\d{2,4}x\d{2,4}\.(?:jpe?g|png|webp|gif)$/i.test(url.pathname)) return true;
+  return false;
+}
+
 const IMAGE_LINK_RE = /\.(?:jpe?g|png|gif|webp|avif)(?:[?#]|$)/i;
 
 /** The pictures on a page, as absolute public addresses, best guesses
@@ -496,6 +523,9 @@ const IMAGE_LINK_RE = /\.(?:jpe?g|png|gif|webp|avif)(?:[?#]|$)/i;
  *      are tracking pixels and icons and are left out.
  *   3. Links straight to a picture file, which is how galleries point at
  *      the full-size version of a thumbnail.
+ *
+ * Any that look like a cropped or thumbnail rendition (see looksCropped)
+ * come after all the rest.
  *
  * Read with patterns, not a DOM: Workers have no DOM, and all this needs
  * is the attributes of a handful of tag kinds. Anything this misses —
@@ -551,10 +581,12 @@ function extractImageCandidates(html, pageUrl) {
     url.hash = '';
     if (seen.has(url.href)) continue;
     seen.add(url.href);
-    out.push(url.href);
-    if (out.length >= MAX_CANDIDATES) break;
+    out.push(url);
   }
-  return out;
+  // Whole-looking pictures first, otherwise in the order found.
+  const whole = out.filter((u) => !looksCropped(u));
+  const cropped = out.filter((u) => looksCropped(u));
+  return [...whole, ...cropped].slice(0, MAX_CANDIDATES).map((u) => u.href);
 }
 
 /** The pictures at an address: the address itself when it is one, else

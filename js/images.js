@@ -178,14 +178,14 @@ function missingStateHtml() {
         <input
           type="url"
           class="wd-image-url-input"
-          placeholder="or paste an image address (URL)"
+          placeholder="or paste a web page or image address"
           aria-label="Image address"
           inputmode="url"
           autocomplete="off"
           autocapitalize="off"
           spellcheck="false"
         />
-        <button type="submit" class="wd-image-url-btn secondary">Add from URL</button>
+        <button type="submit" class="wd-image-url-btn secondary">Find pictures</button>
       </form>
       <p class="wd-image-upload-status"></p>
     </div>
@@ -240,13 +240,13 @@ async function imageFromPasteZone(zoneEl) {
   }
 }
 
-async function uploadImage(word, file, wrapEl) {
+async function uploadImage(word, file, wrapEl, sourceUrl = null) {
   const statusEl = wrapEl.querySelector('.wd-image-upload-status');
   if (statusEl) statusEl.textContent = 'Uploading…';
   try {
     const res = await fetch(imageUrlFor(word), {
       method: 'PUT',
-      headers: { 'Content-Type': file.type || 'image/png' },
+      headers: { 'Content-Type': file.type || 'image/png', ...(sourceUrl ? { 'X-Source-Url': sourceUrl } : {}) },
       body: file,
     });
     if (!res.ok) {
@@ -258,21 +258,84 @@ async function uploadImage(word, file, wrapEl) {
     // skipping the word as already known.
     preloaded.delete(word);
     showImage(wrapEl, URL.createObjectURL(file));
+    return true;
   } catch (err) {
     console.error('Image upload failed:', err);
     if (statusEl) statusEl.textContent = `⚠️ ${err.message}`;
+    return false;
   }
 }
 
-/** Has the server download the picture at `rawUrl` and keep its own copy
- * as this word's image, so it survives the link going dead. The server
- * does the downloading because a browser can't read most other sites'
- * images (no CORS), and could only hand back bytes it was allowed to see
- * anyway. What gets shown afterwards is the stored copy, not the
- * original link — if that displays, the copy is really there. */
-async function uploadImageFromUrl(word, rawUrl, wrapEl) {
-  const statusEl = wrapEl.querySelector('.wd-image-upload-status');
+/** Adding a picture from a web address.
+ *
+ * The address can be a picture, or — far more often, since it is what is
+ * sitting in the address bar — a page with pictures on it. The worker
+ * lists what is at the address (`/image-candidates`); a link straight to
+ * a picture is simply saved, and for a page they are put in front of you
+ * one at a time to say "Yes, that's it" or "No, next". Each is downloaded
+ * through the worker (`/image-proxy`) before it is shown, so what you
+ * approve is the very file that is then stored, and one the worker can't
+ * get hold of (a host that refuses it) never reaches the screen — it is
+ * skipped without a word. The server has to do the downloading because a
+ * browser can't read most other sites' pictures (no CORS).
+ *
+ * What is saved is a copy, uploaded to this app's own storage, so it
+ * survives the original going away. */
+const MIN_PICK_SIDE = 100;
+
+async function candidatePicture(candidateUrl, pageUrl, { minSide = MIN_PICK_SIDE } = {}) {
+  try {
+    const res = await fetch(
+      `${WORKER_URL}/image-proxy?url=${encodeURIComponent(candidateUrl)}&ref=${encodeURIComponent(pageUrl)}`
+    );
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    const size = await new Promise((resolve) => {
+      const probe = new Image();
+      probe.onload = () => resolve({ w: probe.naturalWidth, h: probe.naturalHeight });
+      probe.onerror = () => resolve(null);
+      probe.src = objectUrl;
+    });
+    // Undecodable, or too small to be anything but a button or a bullet.
+    if (!size || size.w < minSide || size.h < minSide) {
+      URL.revokeObjectURL(objectUrl);
+      return null;
+    }
+    return { blob, objectUrl, candidateUrl, ...size };
+  } catch {
+    return null;
+  }
+}
+
+/** Shows `picture` with Yes/No buttons; resolves 'yes', 'no' or 'cancel'. */
+function askAboutPicture(wrapEl, picture, position) {
+  return new Promise((resolve) => {
+    wrapEl.classList.remove('wd-image-loaded');
+    wrapEl.classList.add('wd-image-missing');
+    wrapEl.innerHTML = `
+      <div class="wd-image-pick">
+        <p class="wd-image-pick-question">Is this the one? <span class="wd-image-pick-count">${escapeAttr(position)}</span></p>
+        <img class="wd-image-pick-img" alt="" src="${picture.objectUrl}" />
+        <div class="wd-image-pick-buttons">
+          <button type="button" class="wd-image-pick-yes">Yes</button>
+          <button type="button" class="wd-image-pick-no secondary">No, next</button>
+        </div>
+        <button type="button" class="wd-image-pick-cancel secondary">Stop looking</button>
+        <p class="wd-image-upload-status"></p>
+      </div>
+    `;
+    wrapEl.querySelector('.wd-image-pick-yes').addEventListener('click', () => resolve('yes'));
+    wrapEl.querySelector('.wd-image-pick-no').addEventListener('click', () => resolve('no'));
+    wrapEl.querySelector('.wd-image-pick-cancel').addEventListener('click', () => resolve('cancel'));
+    wrapEl.querySelector('.wd-image-pick-img').addEventListener('click', () => openLightbox(picture.objectUrl));
+  });
+}
+
+async function addFromWebAddress(word, rawUrl, wrapEl) {
+  // Looked up each time: the slot is redrawn between one step and the next.
   const say = (text) => {
+    const statusEl = wrapEl.querySelector('.wd-image-upload-status');
     if (statusEl) statusEl.textContent = text;
   };
   let link;
@@ -281,28 +344,84 @@ async function uploadImageFromUrl(word, rawUrl, wrapEl) {
     if (link.protocol !== 'http:' && link.protocol !== 'https:') throw new Error('not web');
   } catch {
     say('⚠️ Paste a full web address, starting with http:// or https://');
-    return false;
+    return;
   }
-  say('Saving a copy…');
+  say('Looking for pictures…');
+
+  let found;
   try {
-    const res = await fetch(`${WORKER_URL}/image/${encodeURIComponent(word)}/fetch`, {
+    const res = await fetch(`${WORKER_URL}/image-candidates`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ url: link.href }),
     });
-    if (!res.ok) {
-      const body = await res.json().catch(() => ({}));
-      throw new Error(body.error || `couldn't save it (HTTP ${res.status})`);
-    }
-    preloaded.delete(word);
-    // A fresh query string so the browser can't answer from a copy of
-    // whatever this word's picture was before.
-    showImage(wrapEl, `${imageUrlFor(word)}&t=${Date.now()}`);
-    return true;
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(body.error || `couldn't read that address (HTTP ${res.status})`);
+    found = body;
   } catch (err) {
-    console.error('Image fetch-by-URL failed:', err);
+    console.error('Looking up pictures at an address failed:', err);
     say(`⚠️ ${err.message}`);
-    return false;
+    return;
+  }
+
+  // A link to the picture itself needs no second opinion.
+  if (found.direct) {
+    say('Saving a copy…');
+    // Whatever size it is: you pointed straight at it.
+    const picture = await candidatePicture(found.candidates[0], found.page, { minSide: 1 });
+    if (!picture) {
+      say("⚠️ Couldn't download that picture. Is the link still alive, and public?");
+      return;
+    }
+    await uploadImage(word, picture.blob, wrapEl, link.href);
+    URL.revokeObjectURL(picture.objectUrl);
+    return;
+  }
+
+  const candidates = found.candidates;
+  // One ahead, so that "No" is answered by a picture that is already
+  // here rather than a wait.
+  const fetched = new Map();
+  const get = (i) => {
+    if (i >= candidates.length) return null;
+    if (!fetched.has(i)) fetched.set(i, candidatePicture(candidates[i], found.page));
+    return fetched.get(i);
+  };
+
+  let shown = 0;
+  let finished = false;
+  for (let i = 0; i < candidates.length && !finished; i++) {
+    if (!wrapEl.isConnected) return; // moved on to another card
+    // Whatever was on screen has been answered; don't leave its buttons
+    // looking live while the next picture is fetched.
+    for (const button of wrapEl.querySelectorAll('button')) button.disabled = true;
+    say(`Checking picture ${i + 1} of ${candidates.length}…`);
+    get(i + 1);
+    const picture = await get(i);
+    if (!picture) continue;
+    shown++;
+    const answer = await askAboutPicture(wrapEl, picture, `(picture ${shown})`);
+    if (answer === 'yes') {
+      for (const button of wrapEl.querySelectorAll('button')) button.disabled = true;
+      say('Saving a copy…');
+      if (!(await uploadImage(word, picture.blob, wrapEl, found.page))) {
+        showMissing(wrapEl, wrapEl.querySelector('.wd-image-upload-status')?.textContent || '⚠️ Saving failed.');
+      }
+      finished = true;
+    } else if (answer === 'cancel') {
+      showMissing(wrapEl);
+      finished = true;
+    }
+  }
+  for (const pending of fetched.values()) pending.then((p) => p && URL.revokeObjectURL(p.objectUrl));
+  // Ran out of pictures without one being chosen.
+  if (!finished && wrapEl.isConnected) {
+    showMissing(
+      wrapEl,
+      shown > 0
+        ? "That was the last picture on the page. Try another address, or paste one in."
+        : "Couldn't get any usable pictures from that page. Try the picture's own address, or paste one in."
+    );
   }
 }
 
@@ -346,7 +465,7 @@ function wireMissing(wrapEl) {
     e.preventDefault();
     const submitBtn = urlForm.querySelector('button');
     submitBtn.disabled = true;
-    await uploadImageFromUrl(word, urlInput.value, wrapEl);
+    await addFromWebAddress(word, urlInput.value, wrapEl);
     // On success the slot has been replaced; on failure it's still here
     // and should be usable again, with the address left to correct.
     submitBtn.disabled = false;
@@ -365,7 +484,7 @@ function wireMissing(wrapEl) {
     const link = asWebLink(e.clipboardData?.getData('text/plain'));
     if (link) {
       e.preventDefault();
-      uploadImageFromUrl(word, link, wrapEl);
+      addFromWebAddress(word, link, wrapEl);
       return;
     }
     // Nothing usable on the event itself — but the box is editable, so
@@ -386,11 +505,12 @@ function wireMissing(wrapEl) {
   });
 }
 
-function showMissing(wrapEl) {
+function showMissing(wrapEl, message = '') {
   wrapEl.classList.remove('wd-image-loaded');
   wrapEl.classList.add('wd-image-missing');
   wrapEl.innerHTML = missingStateHtml();
   wireMissing(wrapEl);
+  if (message) wrapEl.querySelector('.wd-image-upload-status').textContent = message;
 }
 
 /** Full-screen viewer for one picture. A slot is 110-160px wide, which

@@ -43,12 +43,14 @@
  * Fourth endpoint, DELETE /image/:word — evicts a word's cached image
  * (no-op if there wasn't one), e.g. to make room for a redo.
  *
- * Fifth endpoint, POST /image/:word/fetch, body = {"url": "..."}. The
- * worker downloads that picture itself and stores *its own copy* as the
- * word's image, so the picture outlives the page it came from. It has to
- * be the worker that fetches: a browser may only read another site's
- * response if that site opts in with CORS headers, and most image hosts
- * don't.
+ * Fifth and sixth endpoints, for adding a picture from a web address:
+ * POST /image-candidates, body = {"url": "..."}, answers with the pictures
+ * found at that address (just the address itself if it is a picture, else
+ * the images on the page it points to), and GET /image-proxy?url=...
+ * downloads one of them so the app can show it for approval and then
+ * store it with the ordinary PUT. Both exist because a browser may only
+ * read another site's response if that site opts in with CORS headers,
+ * and most don't. Nothing is stored by either.
  */
 
 const SYNC_ID_RE = /^[A-Za-z0-9_-]{16,64}$/;
@@ -58,7 +60,7 @@ const MAX_ROWS_PER_PUSH = 1000;
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, X-Sync-Id',
+  'Access-Control-Allow-Headers': 'Content-Type, X-Sync-Id, X-Source-Url',
 };
 
 function json(body, status = 200) {
@@ -299,12 +301,20 @@ async function handleImageUpload(request, env, word) {
   if (bytes.byteLength > MAX_IMAGE_BYTES) {
     return json({ error: `Image too large (max ${MAX_IMAGE_BYTES / (1024 * 1024)}MB)` }, 413);
   }
-  await env.IMAGES.put(`${word}.jpg`, bytes, { httpMetadata: { contentType } });
+  // Where the picture came from, when the app says (it does for one added
+  // from a web address): kept alongside, for the day someone wonders.
+  const sourceUrl = (request.headers.get('X-Source-Url') || '').slice(0, 1000);
+  await env.IMAGES.put(`${word}.jpg`, bytes, {
+    httpMetadata: { contentType },
+    ...(sourceUrl ? { customMetadata: { sourceUrl } } : {}),
+  });
   return json({ ok: true });
 }
 
 const MAX_REDIRECTS = 3;
 const FETCH_TIMEOUT_MS = 15000;
+const MAX_PAGE_BYTES = 2 * 1024 * 1024;
+const MAX_CANDIDATES = 40;
 
 /** What kind of picture these bytes are, read from the bytes themselves,
  * or null if it is none this app stores. The server's Content-Type is not
@@ -348,70 +358,78 @@ function checkFetchableUrl(url) {
   return null;
 }
 
-/** Downloads `link` as an image — following a few redirects, each
- * re-checked — and returns { bytes, contentType } or { error, status }.
- * The size cap is enforced while reading, not just from Content-Length,
- * which a server can omit or misstate. */
-async function downloadImage(link) {
+/** Fetches `link`, following a few redirects with each hop re-checked.
+ * Returns { res, url } (url being where it ended up) or { error, status }.
+ * `referer` is sent when given: a picture on a page is often only served
+ * to requests that appear to come from that page. */
+async function fetchPublic(link, { referer = null, signal }) {
   let url = link;
-  const abort = new AbortController();
-  const timer = setTimeout(() => abort.abort(), FETCH_TIMEOUT_MS);
-  try {
-    let res;
-    for (let hop = 0; ; hop++) {
-      const problem = checkFetchableUrl(url);
-      if (problem) return { error: problem, status: 400 };
-      res = await fetch(url, {
-        redirect: 'manual',
-        signal: abort.signal,
-        headers: {
-          // Some image hosts turn away anything that doesn't look like a
-          // browser asking for a picture.
-          'User-Agent': 'Mozilla/5.0 (compatible; scrabble-study-image-fetch)',
-          Accept: 'image/avif,image/webp,image/png,image/jpeg,image/gif,*/*;q=0.5',
-        },
-      });
-      if (res.status >= 300 && res.status < 400 && res.headers.get('Location')) {
-        if (hop >= MAX_REDIRECTS) return { error: 'Too many redirects.', status: 502 };
-        url = new URL(res.headers.get('Location'), url);
-        continue;
-      }
-      break;
+  for (let hop = 0; ; hop++) {
+    const problem = checkFetchableUrl(url);
+    if (problem) return { error: problem, status: 400 };
+    const res = await fetch(url, {
+      redirect: 'manual',
+      signal,
+      headers: {
+        // Some sites turn away anything that doesn't look like a browser.
+        'User-Agent': 'Mozilla/5.0 (compatible; scrabble-study-image-fetch)',
+        Accept: 'text/html,image/avif,image/webp,image/png,image/jpeg,image/gif,*/*;q=0.5',
+        ...(referer ? { Referer: referer } : {}),
+      },
+    });
+    if (res.status >= 300 && res.status < 400 && res.headers.get('Location')) {
+      if (hop >= MAX_REDIRECTS) return { error: 'Too many redirects.', status: 502 };
+      url = new URL(res.headers.get('Location'), url);
+      continue;
     }
     if (!res.ok) {
       return { error: `That site answered HTTP ${res.status}. Is the link still alive, and public?`, status: 502 };
     }
-    const declared = Number(res.headers.get('Content-Length'));
-    if (declared > MAX_IMAGE_BYTES) return { error: tooLarge(), status: 413 };
+    return { res, url };
+  }
+}
 
-    const chunks = [];
-    let total = 0;
-    const reader = res.body.getReader();
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > MAX_IMAGE_BYTES) {
-        await reader.cancel();
-        return { error: tooLarge(), status: 413 };
-      }
-      chunks.push(value);
+/** Reads a response body, stopping once `limit` bytes are in. The cap is
+ * enforced while reading, not just from Content-Length, which a server
+ * can omit or misstate. Returns { bytes, truncated }. */
+async function readCapped(res, limit) {
+  const chunks = [];
+  let total = 0;
+  let truncated = false;
+  const reader = res.body.getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    chunks.push(value);
+    if (total > limit) {
+      truncated = true;
+      await reader.cancel();
+      break;
     }
-    const bytes = new Uint8Array(total);
-    let offset = 0;
-    for (const chunk of chunks) {
-      bytes.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    const contentType = sniffImageType(bytes);
-    if (!contentType) {
-      const said = (res.headers.get('Content-Type') || 'unknown type').split(';')[0];
-      return {
-        error: `That link isn't a PNG, JPEG, GIF, WebP or AVIF picture (it returned ${said}). Use the picture's own address — right-click it and copy the image address.`,
-        status: 415,
-      };
-    }
-    return { bytes, contentType };
+  }
+  const bytes = new Uint8Array(Math.min(total, limit));
+  let offset = 0;
+  for (const chunk of chunks) {
+    const room = bytes.length - offset;
+    if (room <= 0) break;
+    bytes.set(chunk.subarray(0, room), offset);
+    offset += Math.min(chunk.byteLength, room);
+  }
+  return { bytes, truncated };
+}
+
+function tooLarge() {
+  return `Image too large (max ${MAX_IMAGE_BYTES / (1024 * 1024)}MB)`;
+}
+
+/** Runs `work(signal)` under the fetch time limit, turning a timeout or
+ * any thrown error into the { error, status } shape. */
+async function withFetchLimits(work) {
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), FETCH_TIMEOUT_MS);
+  try {
+    return await work(abort.signal);
   } catch (err) {
     if (err.name === 'AbortError') return { error: 'That site took too long to answer.', status: 504 };
     return { error: `Couldn't download that link: ${err.message}`, status: 502 };
@@ -420,18 +438,129 @@ async function downloadImage(link) {
   }
 }
 
-function tooLarge() {
-  return `Image too large (max ${MAX_IMAGE_BYTES / (1024 * 1024)}MB)`;
+function decodeEntities(text) {
+  return text
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(Number(d)))
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
 }
 
-/** Fetches a picture from a URL and keeps a copy as the word's image —
- * the copy is the point: a link can die, the stored picture won't. The
- * address it came from is kept alongside, as metadata, for the day
- * someone wonders where a picture came from. */
-async function handleImageFromUrl(request, env, word) {
-  if (!WORD_RE.test(word)) {
-    return json({ error: 'Invalid word' }, 400);
+function parseTagAttributes(tag) {
+  const attrs = {};
+  // Skip "<name" itself, then read name[=value] pairs.
+  const re = /([^\s"'<>\/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g;
+  re.lastIndex = tag.search(/\s/);
+  if (re.lastIndex < 0) return attrs;
+  let m;
+  while ((m = re.exec(tag))) {
+    const value = m[2] ?? m[3] ?? m[4] ?? '';
+    attrs[m[1].toLowerCase()] = decodeEntities(value);
   }
+  return attrs;
+}
+
+/** The address in a srcset worth fetching: the largest it offers. The
+ * descriptors are widths ("800w") or densities ("2x"); with none, the
+ * entry stands alone. Commas can occur inside a URL, so entries are cut
+ * only where a comma is followed by whitespace, which a real separator
+ * always is. */
+function bestOfSrcset(srcset) {
+  let best = null;
+  let bestSize = -1;
+  for (const entry of srcset.split(/,\s+/)) {
+    const [url, descriptor] = entry.trim().split(/\s+/);
+    if (!url) continue;
+    const size = descriptor ? parseFloat(descriptor) || 0 : 1;
+    if (size > bestSize) {
+      best = url;
+      bestSize = size;
+    }
+  }
+  return best;
+}
+
+const IMAGE_LINK_RE = /\.(?:jpe?g|png|gif|webp|avif)(?:[?#]|$)/i;
+
+/** The pictures on a page, as absolute public addresses, best guesses
+ * first, with nothing worth showing left out and nothing repeated:
+ *
+ *   1. The ones the page itself nominates as its picture — Open Graph and
+ *      Twitter card images, `image_src` — which is usually the main one.
+ *   2. Every <img> (and <picture> <source>) in document order, taking the
+ *      lazy-loading attributes that many pages use in place of `src`, and
+ *      the largest candidate of a srcset. Ones declared 64px or smaller
+ *      are tracking pixels and icons and are left out.
+ *   3. Links straight to a picture file, which is how galleries point at
+ *      the full-size version of a thumbnail.
+ *
+ * Read with patterns, not a DOM: Workers have no DOM, and all this needs
+ * is the attributes of a handful of tag kinds. Anything this misses —
+ * pictures a script puts on the page afterwards, mostly — is out of reach
+ * of any fetch that doesn't run the page. */
+function extractImageCandidates(html, pageUrl) {
+  // A <base href> changes what every relative address on the page means.
+  let baseUrl = pageUrl;
+  const baseTag = html.match(/<base\b[^>]*>/i);
+  if (baseTag) {
+    try {
+      baseUrl = new URL(parseTagAttributes(baseTag[0]).href, pageUrl);
+    } catch {
+      /* an unusable <base> is ignored, as browsers do */
+    }
+  }
+  const nominated = [];
+  const inline = [];
+  const linked = [];
+
+  for (const [tag] of html.matchAll(/<(?:meta|link|img|source|a)\b[^>]*>/gi)) {
+    const kind = tag.slice(1, tag.search(/[\s>\/]/)).toLowerCase();
+    const a = parseTagAttributes(tag);
+    if (kind === 'meta') {
+      const key = (a.property || a.name || '').toLowerCase();
+      if (/^(?:og:image(?::url|:secure_url)?|twitter:image(?::src)?)$/.test(key) && a.content) nominated.push(a.content);
+    } else if (kind === 'link') {
+      if ((a.rel || '').toLowerCase().split(/\s+/).includes('image_src') && a.href) nominated.push(a.href);
+    } else if (kind === 'img' || kind === 'source') {
+      const w = parseInt(a.width, 10);
+      const h = parseInt(a.height, 10);
+      if ((w > 0 && w <= 64) || (h > 0 && h <= 64)) continue;
+      const set = a.srcset || a['data-srcset'];
+      const single = a['data-src'] || a['data-original'] || a['data-lazy-src'] || a.src;
+      const pick = (set && bestOfSrcset(set)) || single;
+      if (pick) inline.push(pick);
+    } else if (kind === 'a') {
+      if (a.href && IMAGE_LINK_RE.test(a.href)) linked.push(a.href);
+    }
+  }
+
+  const seen = new Set();
+  const out = [];
+  for (const raw of [...nominated, ...inline, ...linked]) {
+    let url;
+    try {
+      url = new URL(raw.trim(), baseUrl);
+    } catch {
+      continue;
+    }
+    if (checkFetchableUrl(url)) continue;
+    if (/\.(?:svg|ico)(?:[?#]|$)/i.test(url.pathname)) continue;
+    url.hash = '';
+    if (seen.has(url.href)) continue;
+    seen.add(url.href);
+    out.push(url.href);
+    if (out.length >= MAX_CANDIDATES) break;
+  }
+  return out;
+}
+
+/** The pictures at an address: the address itself when it is one, else
+ * the pictures on the page there (see extractImageCandidates). Nothing
+ * is downloaded beyond the first couple of megabytes of a page. */
+async function handleImageCandidates(request) {
   let link;
   try {
     const body = await request.json();
@@ -439,13 +568,69 @@ async function handleImageFromUrl(request, env, word) {
   } catch {
     return json({ error: "That doesn't look like a web address." }, 400);
   }
-  const got = await downloadImage(link);
-  if (got.error) return json({ error: got.error }, got.status);
-  await env.IMAGES.put(`${word}.jpg`, got.bytes, {
-    httpMetadata: { contentType: got.contentType },
-    customMetadata: { sourceUrl: link.href.slice(0, 1000) },
+  const got = await withFetchLimits(async (signal) => {
+    const fetched = await fetchPublic(link, { signal });
+    if (fetched.error) return fetched;
+    const { res, url } = fetched;
+    const { bytes } = await readCapped(res, MAX_PAGE_BYTES);
+    // Only the opening bytes are needed to tell; the size limit for a
+    // picture is applied when it is actually downloaded (see
+    // handleImageProxy), not here.
+    if (sniffImageType(bytes)) {
+      return { direct: true, page: url.href, candidates: [url.href] };
+    }
+    const type = (res.headers.get('Content-Type') || '').toLowerCase();
+    if (!/html|xml|text\/plain/.test(type)) {
+      return {
+        error: `That link isn't a picture or a web page (it returned ${type.split(';')[0] || 'an unknown type'}).`,
+        status: 415,
+      };
+    }
+    const candidates = extractImageCandidates(new TextDecoder().decode(bytes), url);
+    if (candidates.length === 0) {
+      return { error: "Couldn't find any pictures on that page. Try the picture's own address.", status: 404 };
+    }
+    return { direct: false, page: url.href, candidates };
   });
-  return json({ ok: true, contentType: got.contentType, bytes: got.bytes.byteLength });
+  if (got.error) return json({ error: got.error }, got.status);
+  return json(got);
+}
+
+/** Downloads one picture for the app to look at (and, if approved, store
+ * with a PUT of its own). Answers with the bytes, labelled by what they
+ * really are. `ref`, when given, is the page the picture came from and is
+ * sent as the Referer, since many hosts only serve a picture to a request
+ * that appears to come from the page that embeds it. */
+async function handleImageProxy(url) {
+  let link;
+  let ref = null;
+  try {
+    link = new URL(url.searchParams.get('url') || '');
+    if (url.searchParams.get('ref')) ref = new URL(url.searchParams.get('ref')).href;
+  } catch {
+    return json({ error: "That doesn't look like a web address." }, 400);
+  }
+  const got = await withFetchLimits(async (signal) => {
+    const fetched = await fetchPublic(link, { referer: ref, signal });
+    if (fetched.error) return fetched;
+    const declared = Number(fetched.res.headers.get('Content-Length'));
+    if (declared > MAX_IMAGE_BYTES) return { error: tooLarge(), status: 413 };
+    const { bytes, truncated } = await readCapped(fetched.res, MAX_IMAGE_BYTES);
+    if (truncated) return { error: tooLarge(), status: 413 };
+    const contentType = sniffImageType(bytes);
+    if (!contentType) {
+      const said = (fetched.res.headers.get('Content-Type') || 'unknown type').split(';')[0];
+      return {
+        error: `That link isn't a PNG, JPEG, GIF, WebP or AVIF picture (it returned ${said}).`,
+        status: 415,
+      };
+    }
+    return { bytes, contentType };
+  });
+  if (got.error) return json({ error: got.error }, got.status);
+  return new Response(got.bytes, {
+    headers: { 'Content-Type': got.contentType, 'Cache-Control': 'no-store', ...CORS_HEADERS },
+  });
 }
 
 /** Evicts a word's cached image (no-op if there wasn't one) — e.g. to
@@ -489,10 +674,16 @@ export default {
         return json({ error: `Internal error: ${err.message}` }, 500);
       }
     }
-    const fetchMatch = url.pathname.match(/^\/image\/([^/]+)\/fetch$/);
-    if (fetchMatch && request.method === 'POST') {
+    if (url.pathname === '/image-candidates' && request.method === 'POST') {
       try {
-        return await handleImageFromUrl(request, env, decodeURIComponent(fetchMatch[1]));
+        return await handleImageCandidates(request);
+      } catch (err) {
+        return json({ error: `Internal error: ${err.message}` }, 500);
+      }
+    }
+    if (url.pathname === '/image-proxy' && request.method === 'GET') {
+      try {
+        return await handleImageProxy(url);
       } catch (err) {
         return json({ error: `Internal error: ${err.message}` }, 500);
       }

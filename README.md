@@ -542,25 +542,46 @@ see the Edit tools below, which exist for when it isn't.
   A paste that arrives as markup rather than on the event — Safari
   likes to insert an `<img>` and leave `clipboardData` empty — is read
   back out of the box and uploaded the same way.
-- **An image address (URL).** Type or paste a link into the address box
-  and press "Add from URL" (or Enter) — or just paste the link into the
-  paste box above, which does the same. The *worker* downloads the
-  picture (`POST /image/:word/fetch`, body `{"url": "..."}`) and stores
-  its own copy in R2, so the picture survives the original link dying.
-  It has to be the worker: a browser can only read another site's image
-  if that site sends CORS headers, and most don't. What's displayed
-  afterwards is the stored copy, so seeing it means the copy exists. The
-  worker accepts only http(s) links to a named public host (no
-  `localhost`, bare IPs or embedded passwords, re-checked on each of up
-  to three redirects), gives up after 15 seconds, and refuses anything
-  over the 8MB cap while reading, whatever Content-Length claimed. It
-  identifies the picture from its first bytes rather than trusting the
-  Content-Type — hosts often label images `application/octet-stream`,
-  and a page can claim `image/png` — and stores PNG, JPEG, GIF, WebP or
-  AVIF only; SVG is refused because it can carry script. A link to a
-  web *page* (rather than the picture itself) is refused with a message
-  saying so; use the picture's own address ("Copy image address"). The
-  link it came from is kept as the object's `sourceUrl` metadata.
+- **A web address (URL).** Paste the address of a *page* — or of a
+  picture — into the address box and press "Find pictures" (or Enter);
+  pasting a link into the paste box above does the same. For a link
+  straight to a picture, that picture is saved. For a page, the pictures
+  on it are shown **one at a time**: "Yes" saves that one and stops,
+  "No, next" moves on to the next, "Stop looking" gives up. The saved
+  thing is a copy in this app's own storage, so it survives the original
+  link dying.
+
+  How it works. The *worker* does all the downloading, because a browser
+  can only read another site's pictures if that site sends CORS headers,
+  and most don't. `POST /image-candidates` (body `{"url": "..."}`) lists
+  what is at the address: the address itself if it is a picture, else the
+  pictures on the page, best guesses first — the ones the page nominates
+  as its picture (Open Graph / Twitter card / `image_src`), then each
+  `<img>` and `<picture>` source in order (lazy-loading attributes and the
+  largest entry of a `srcset` included; `<base href>` respected; ones
+  declared 64px or smaller dropped), then links straight to picture
+  files, which is how galleries point at the full-size version of a
+  thumbnail. Pictures a script adds after the page loads aren't visible
+  to this. Each candidate is then fetched through `GET /image-proxy`
+  (with the page sent as the Referer, since many hosts only serve a
+  picture to a request that looks like it came from the page) *before*
+  it is shown, so what you approve is the file that gets stored (the
+  ordinary `PUT`, with an `X-Source-Url` header recorded as the object's
+  `sourceUrl` metadata). One the worker can't get — a host that refuses
+  it, something that isn't actually a picture, a decoding failure — is
+  skipped without being shown, and so is anything under 100px a side,
+  which is a button or a bullet. The next candidate is fetched while
+  you look at the current one.
+
+  Limits: only http(s) links to a named public host (no `localhost`,
+  bare IPs or embedded passwords, re-checked on each of up to three
+  redirects); 15 seconds; at most the first 2MB of a page is read and 40
+  candidates offered; a picture over 8MB is refused while it is being
+  read, whatever Content-Length claimed. A picture is identified from its
+  first bytes, not from the Content-Type — hosts often label images
+  `application/octet-stream`, and a page can claim `image/png` — and only
+  PNG, JPEG, GIF, WebP or AVIF are kept; SVG is refused because it can
+  carry script. Neither endpoint stores anything.
 - **Choose a file**, for a picture that's already saved somewhere. That upload goes to the worker's `PUT /image/:word`
 (raw image bytes, `Content-Type: image/*`) and is stored in Cloudflare
 R2, shared globally rather than per-device — every other device, and

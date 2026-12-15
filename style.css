@@ -462,6 +462,56 @@ button.secondary {
   max-height: 4rem;
 }
 
+/* Choosing among the pictures found on a page: one at a time, large
+   enough to judge, with the answer buttons directly beneath. */
+.wd-image-pick {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  padding: 0.6rem;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+}
+
+.wd-image-pick-question {
+  margin: 0;
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+
+.wd-image-pick-count {
+  font-weight: 400;
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+.wd-image-pick-img {
+  display: block;
+  width: 100%;
+  max-height: 14rem;
+  object-fit: contain;
+  border-radius: 6px;
+  cursor: zoom-in;
+}
+
+.wd-image-pick-buttons {
+  display: flex;
+  gap: 0.4rem;
+}
+
+.wd-image-pick-buttons button {
+  flex: 1;
+  font-size: 0.9rem;
+  padding: 0.55rem 0.6rem;
+}
+
+.wd-image-pick-cancel {
+  font-size: 0.75rem;
+  padding: 0.3rem 0.6rem;
+}
+
 /* Address box and its button on one row where they fit, stacked where
    they don't (the slot can be as narrow as 110px). */
 .wd-image-url-form {
